@@ -7,6 +7,8 @@ use axerrno::LinuxError;
 use axtask::current;
 use axtask::TaskExtRef;
 use axhal::paging::MappingFlags;
+use axhal::mem::{PAGE_SIZE_4K, VirtAddr, MemoryAddr};
+use memory_addr::VirtAddrRange;
 use arceos_posix_api as api;
 
 const SYS_IOCTL: usize = 29;
@@ -131,16 +133,39 @@ fn handle_syscall(tf: &TrapFrame, syscall_num: usize) -> isize {
     ret
 }
 
-#[allow(unused_variables)]
 fn sys_mmap(
-    addr: *mut usize,
+    _addr: *mut usize,
     length: usize,
     prot: i32,
-    flags: i32,
+    _flags: i32,
     fd: i32,
     _offset: isize,
 ) -> isize {
-    unimplemented!("no sys_mmap!");
+    syscall_body!(sys_mmap, {
+        // Read the file content from the given fd.
+        let file = api::get_file_like(fd)?;
+        let mut buf = alloc::vec![0u8; length];
+        file.read(&mut buf)?;
+
+        // Get the current task's user address space.
+        let curr = current();
+        let aspace = curr.task_ext().aspace.clone();
+        let mut aspace = aspace.lock();
+
+        // Find a free area and map it (aligned to 4K).
+        let size = (length + PAGE_SIZE_4K - 1) & !(PAGE_SIZE_4K - 1);
+        let hint = VirtAddr::from(0x1_0000_0000usize);
+        let limit = VirtAddrRange::from_start_size(aspace.base(), aspace.size());
+        let vaddr = aspace
+            .find_free_area(hint, size, limit)
+            .ok_or(LinuxError::ENOMEM)?;
+
+        let map_flags: MappingFlags = MmapProt::from_bits_truncate(prot).into();
+        aspace.map_alloc(vaddr, size, map_flags, true)?;
+        aspace.write(vaddr, &buf)?;
+
+        Ok(vaddr.as_usize())
+    })
 }
 
 fn sys_openat(dfd: c_int, fname: *const c_char, flags: c_int, mode: api::ctypes::mode_t) -> isize {
